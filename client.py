@@ -1,19 +1,22 @@
-"""Client: sends one bid to the Gateway and prints the response."""
+"""Client: sends one bid to the Gateway and prints the response.
+Usage: python client.py [amount] [bidder]"""
 
-import json
 import logging
 import socket
 import sys
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [CLIENT] %(message)s")
+from messages import setup_logging, send_message, receive_message, HOST, GATEWAY_PORT
+
+setup_logging("CLIENT")
 
 amount = int(sys.argv[1]) if len(sys.argv) > 1 else 150
-request = {"bidder": "alice", "amount": amount}
+bidder = sys.argv[2] if len(sys.argv) > 2 else "alice"
+request = {"bidder": bidder, "amount": amount}
 
-gateway = socket.create_connection(("localhost", 5001))
+gateway = socket.create_connection((HOST, GATEWAY_PORT))
 logging.info(f"Sending: {request}")
-gateway.sendall(json.dumps(request).encode())
+send_message(gateway, request)
 
-response = json.loads(gateway.recv(1024).decode())
+response = receive_message(gateway.makefile("rb"))
 logging.info(f"Received: {response}")
 gateway.close()
