@@ -1,4 +1,5 @@
-"""Peer node for the P2P auction overlay (Milestone 3).
+"""Peer node of the P2P overlay (Milestone 3). In the complete system each peer is a SELLER:
+it hosts its item listings, and the gateway discovers items with a flooding lookup.
 
 Every peer is both a client and a server. It
   * keeps a neighbor table (the overlay links) and a table of the auction items it hosts,
@@ -13,20 +14,20 @@ Usage:
     e.g. python peer.py peer1 7001
          python peer.py peer2 7002 --join 7001
 
-Every message is one JSON object followed by a newline (same format as Milestone 2).
+Every message is one JSON object followed by a newline (see messaging.py).
+To check a running peer from another terminal:  python client.py peers
 """
 
 import argparse
 import json
 import logging
 import os
-import socket
 import sys
 import threading
 import time
 import uuid
 
-from messages import setup_logging, HOST
+from messaging import setup_logging, request, listen, shutdown_soon
 
 DEFAULT_TTL = 3             # max hops a lookup may travel
 LOOKUP_TIMEOUT = 3.0        # seconds the origin waits for responses
@@ -42,19 +43,6 @@ SEED_ITEMS = {
     "peer3": [("item-301", "Rare Painting", 500)],
     "peer4": [("item-401", "Signed Baseball", 120), ("item-402", "Vintage Camera", 90)],
 }
-
-
-def request(port, message, expect_reply=False, timeout=2.0):
-    """Open a connection, send one JSON message, optionally read one JSON reply.
-    Raises OSError / ValueError if the peer is unreachable or answers garbage."""
-    with socket.create_connection((HOST, port), timeout=timeout) as sock:
-        sock.sendall((json.dumps(message) + "\n").encode())
-        if not expect_reply:
-            return None
-        line = sock.makefile("rb").readline()
-        if not line:
-            raise OSError("connection closed without a reply")
-        return json.loads(line.decode())
 
 
 class Peer:
@@ -137,10 +125,7 @@ class Peer:
 
     # --------------------------------------------------------------- start / join / leave
     def start(self):
-        self.server = socket.socket()
-        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind((HOST, self.port))
-        self.server.listen()
+        self.server = listen(self.port)
         logging.info(f"Peer {self.name} listening on port {self.port}; hosting {list(self.items.values())}")
         threading.Thread(target=self.accept_loop, daemon=True).start()
         threading.Thread(target=self.heartbeat_loop, daemon=True).start()
@@ -247,20 +232,18 @@ class Peer:
             self.on_lookup(msg["request"], sender)
         elif kind == "RESPONSE":
             self.on_response(msg)
-        elif kind == "BID":
-            return self.on_bid(msg)
         elif kind == "CLIENT_LOOKUP":
             results = self.lookup(msg["query"], msg.get("ttl", self.ttl))
             return {"type": "LOOKUP_RESULT", "sender": self.me(), "query": msg["query"], "results": results}
         elif kind == "CLIENT_STATUS":
             return {"type": "STATUS", "sender": self.me(), "neighbors": self.neighbor_names(),
                     "known": sorted(self.known), "items": list(self.items.values())}
-        elif kind == "CLIENT_BID":
-            return {"type": "BID_RESULT", "sender": self.me(),
-                    **self.place_bid(msg["item_id"], msg["amount"], msg.get("bidder", "client"))}
         elif kind == "CLIENT_ADD":
             self.add_item(msg["item_id"], msg["name"], msg["price"])
             return {"type": "ADDED", "sender": self.me()}
+        elif kind == "SHUTDOWN":
+            shutdown_soon()
+            return {"type": "BYE", "sender": self.me()}
         elif kind == "CLIENT_LEAVE":
             threading.Thread(target=self.leave, daemon=True).start()
             return {"type": "LEAVING", "sender": self.me()}
@@ -301,9 +284,12 @@ class Peer:
         """Origin side. 1) local check 2) flood to neighbors 3) wait for responses (timeout)."""
         ttl = self.ttl if ttl is None else ttl
         local = self.local_search(query)
-        if local:
+        mine = [{"owner": self.name, "port": self.port, "items": local, "path": [self.name]}] if local else []
+        if any(i["id"].lower() == query.lower() for i in local):
             logging.info(f"LOOKUP '{query}': found locally {local}")
-            return [{"owner": self.name, "port": self.port, "items": local, "path": [self.name]}]
+            return mine                      # an item id is unique: no need to ask anyone else
+        if local:                            # a keyword can match items on other peers too
+            logging.info(f"LOOKUP '{query}': found locally {local}, also asking the network")
 
         rid = uuid.uuid4().hex[:8]
         req = {"id": rid, "origin": self.me(), "query": query, "ttl": ttl, "path": [self.name]}
@@ -327,7 +313,7 @@ class Peer:
             time.sleep(0.05)
 
         with self.lock:
-            results = self.pending.pop(rid)
+            results = mine + self.pending.pop(rid)
         if results:
             for r in results:
                 logging.info(f"LOOKUP RESULT: {r['items']} at {r['owner']} (port {r['port']}), "
@@ -376,40 +362,9 @@ class Peer:
         logging.info(f"RESPONSE {rid}: relaying back to {back['name']}")
         self.send_to(back["name"], back["port"], dict(msg, sender=self.me()))
 
-    # ------------------------------------------------------------------ bidding on a discovered item
-    def place_bid(self, item_id, amount, bidder):
-        """Discover the owner with a lookup, then bid on it directly."""
-        results = self.lookup(item_id)
-        results = [r for r in results if any(i["id"].lower() == item_id.lower() for i in r["items"])]
-        if not results:
-            return {"status": "not_found", "item_id": item_id}
-        owner = results[0]
-        if owner["owner"] == self.name:
-            return self.on_bid({"item_id": item_id, "amount": amount, "bidder": bidder})
-        reply = self.send_to(owner["owner"], owner["port"],
-                             {"type": "BID", "sender": self.me(), "item_id": item_id,
-                              "amount": amount, "bidder": bidder}, expect_reply=True)
-        return reply or {"status": "owner_unreachable", "item_id": item_id}
-
-    def on_bid(self, msg):
-        with self.lock:
-            item = next((i for i in self.items.values() if i["id"].lower() == msg["item_id"].lower()), None)
-            if item is None:
-                return {"type": "BID_RESULT", "status": "not_found", "item_id": msg["item_id"]}
-            if msg["amount"] > item["price"]:
-                item["price"] = msg["amount"]
-                status = "accepted"
-            else:
-                status = "rejected"
-            result = {"type": "BID_RESULT", "status": status, "item": item["name"],
-                      "price": item["price"], "owner": self.name}
-        logging.info(f"BID by {msg['bidder']} on {item['name']} for {msg['amount']}: {status}")
-        return result
-
     # ------------------------------------------------------------------ interactive shell
     def shell(self):
-        help_text = ("commands: peers | items | lookup <query> | bid <item_id> <amount> | "
-                     "add <id> <name> <price> | leave | crash | help")
+        help_text = "commands: peers | items | lookup <query> | add <id> <name> <price> | leave | crash | help"
         print(help_text)
         while self.running:
             try:
@@ -427,8 +382,6 @@ class Peer:
                     print(list(self.items.values()))
                 elif cmd == "lookup" and args:
                     print(self.lookup(" ".join(args)))
-                elif cmd == "bid" and len(args) == 2:
-                    print(self.place_bid(args[0], int(args[1]), self.name))
                 elif cmd == "add" and len(args) >= 3:
                     self.add_item(args[0], " ".join(args[1:-1]), int(args[-1]))
                 elif cmd == "leave":
